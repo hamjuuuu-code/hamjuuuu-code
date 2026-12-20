@@ -5,5 +5,10 @@
   "assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": true },
   "d1_databases": [{ "binding": "DB", "database_name": "srs-academy", "database_id": "1d621882-de6b-4567-a20f-7fcb2884a6c1", "migrations_dir": "migrations" }],
   "triggers": { "crons": ["0 4 * * *"] },
-  "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "srs-photos" }]
+  "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "srs-photos" }],
+  // Free demo without R2: npx wrangler deploy --env demo (photos and snapshots are not stored)
+  "env": { "demo": {
+    "d1_databases": [{ "binding": "DB", "database_name": "srs-academy", "database_id": "1d621882-de6b-4567-a20f-7fcb2884a6c1", "migrations_dir": "migrations" }],
+    "triggers": { "crons": ["0 4 * * *"] }
+  } }
 }
