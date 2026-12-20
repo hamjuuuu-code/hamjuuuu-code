@@ -36,7 +36,8 @@ for (const scheme of ['light', 'dark']) for (const w of [320, 375, 768, 1280]) {
 { const { ctx, p } = await open(own, 375, 'light');
   ok('শুভেচ্ছায় নাম ও ভূমিকা', (await p.textContent('#h')).endsWith(', হামজা') && (await p.textContent('#today')).endsWith('মালিক'));
   ok('ক্লাস নেই বার্তা, ভুয়া সংখ্যা নেই', (await p.textContent('#cls')).includes('আজ কোনো ক্লাস নেই') && (await p.textContent('#stats')).includes('৳০'));
-  await p.click('.tiles [data-go=exams]'); ok('অসমাপ্ত অংশে "পরের ধাপে" বার্তা', (await p.textContent('#toast')) === 'এই অংশ পরের ধাপে আসবে।' && await p.isVisible('#toast.show'));
+  await p.click('.tiles [data-go=teachers]'); await p.waitForSelector('#tcmain .dcard'); ok('শিক্ষক টাইল শিক্ষক পাতা খোলে ("পরের ধাপে" আর নেই)', (await p.textContent('#h')) === 'শিক্ষক' && !(await p.isVisible('#toast.show')));
+  await p.evaluate(() => show('dash')); await p.waitForSelector('#stats .st');
   await p.click('#acct'); await p.click('#lang2 [data-lang=en]'); ok('English টগল (ফোনে মেনুর ভেতরে)', (await p.textContent('.act.p')).includes('Take payment') && (await p.textContent('#h')).includes('হামজা'));
   await p.click('#lang2 [data-lang=bn]'); await p.keyboard.press('Escape');
   await p.click('#acct'); ok('অ্যাকাউন্ট মেনু খোলে', await p.isVisible('#out') && (await p.textContent('#mname')) === 'হামজা');
