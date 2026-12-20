@@ -1,0 +1,20 @@
+{
+  "name": "srs-app",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "db:migrate": "wrangler d1 migrations apply DB --local",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "invite:owner": "node scripts/invite-owner.mjs",
+    "mfa:reset": "node scripts/mfa-reset.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "wrangler": "^4.173.1"
+  },
+  "type": "module",
+  "private": true
+}
