@@ -1,0 +1,2 @@
+libheif-js 1.23.7, distributed unmodified. The wrapper and build scripts are available at https://github.com/catdad-experiments/libheif-js and package version https://www.npmjs.com/package/libheif-js/v/1.23.7 .
+libheif and applicable license are included with this distribution. Upstream source: https://github.com/strukturag/libheif/tree/v1.23.6 .
