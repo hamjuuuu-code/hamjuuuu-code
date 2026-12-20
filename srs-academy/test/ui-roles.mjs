@@ -30,7 +30,7 @@ const noScroll = (p) => p.evaluate(() => document.documentElement.scrollWidth - 
 // Menus per role (desktop sidebar + phone)
 { const { ctx, p } = await open(off, 1280, 'light');
   const side = await labels(p, '.side button');
-  ok('অফিস: বাম মেনু ঠিক', side.join('|') === 'হোম|নতুন ভর্তি|টাকা নিন|রসিদ|বিল জমা|শিক্ষার্থী|ব্যাচ ও রুটিন|নোটিশ');
+  ok('অফিস: বাম মেনু ঠিক', side.join('|') === 'হোম|নতুন ভর্তি|টাকা নিন|রসিদ|বিল জমা|শিক্ষার্থী|শিক্ষক|ব্যাচ ও রুটিন|পরীক্ষা ও ফল|রিপোর্ট|নোটিশ|মেসেজ / SMS');
   ok('অফিস: হিরোতে টাকা নিন + নতুন ভর্তি', (await labels(p, '.act')).join('|') === 'টাকা নিন|নতুন ভর্তি');
   ok('অফিস: স্টাফ/অডিট নেই', !side.some((s) => /স্টাফ|অডিট/.test(s)));
   await p.screenshot({ path: `${OUT}/roles-office-1280.png` }); await ctx.close(); }

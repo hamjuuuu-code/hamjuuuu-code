@@ -1,0 +1,17 @@
+{
+  "name": "SRS Academy · স্টাফ প্যানেল",
+  "short_name": "SRS Academy",
+  "description": "SRS Academy-র স্টাফদের জন্য: ভর্তি, ফি, হাজিরা, রুটিন, ফল ও নোটিশ।",
+  "lang": "bn",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#e9eef8",
+  "theme_color": "#102748",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

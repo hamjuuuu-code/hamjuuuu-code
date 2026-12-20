@@ -6,6 +6,14 @@
 <meta name="robots" content="noindex,nofollow">
 <title>SRS Academy · স্টাফ সাইন-ইন</title>
 <link rel="preload" href="/fonts/noto-sans-bengali-bengali-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#102748">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SRS Academy">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="apple-touch-icon" href="/icons/apple-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
@@ -33,9 +41,10 @@
     <button type="button" class="icon in-only" id="bell" aria-label="নোটিফিকেশন"><svg aria-hidden="true"><use href="#i-bell"/></svg></button>
     <button type="button" class="icon" id="theme" aria-label="ডার্ক মোড">🌙</button>
     <button type="button" class="av in-only" id="acct" aria-label="অ্যাকাউন্ট" aria-haspopup="true" aria-expanded="false" aria-controls="menu"></button>
-    <div class="menu" id="menu" hidden><b id="mname"></b><small id="mrole"></small><div class="seg" id="lang2" role="group" aria-label="ভাষা"><button type="button" data-lang="bn" aria-pressed="true">বাংলা</button><button type="button" data-lang="en" aria-pressed="false">English</button></div><button type="button" id="out" data-t="signout">সাইন-আউট</button></div>
+    <div class="menu" id="menu" hidden><b id="mname"></b><small id="mrole"></small><div class="seg" id="lang2" role="group" aria-label="ভাষা"><button type="button" data-lang="bn" aria-pressed="true">বাংলা</button><button type="button" data-lang="en" aria-pressed="false">English</button></div><button type="button" id="inst" data-t="install" hidden>ফোনে অ্যাপ হিসেবে রাখুন</button><p class="insthelp" id="insthelp" hidden></p><button type="button" id="out" data-t="signout">সাইন-আউট</button></div>
   </div>
 </header>
+<p class="offbar" id="offbar" role="status" data-t="offline" hidden>ইন্টারনেট নেই — নতুন তথ্য আসবে না, কিছু সংরক্ষণও হবে না।</p>
 <main id="view"></main>
 <footer>
   <p><a href="#" data-t="terms">শর্তাবলি</a> · <a href="#" data-t="privacy">গোপনীয়তা</a> · <a href="#" data-t="support">সহায়তা</a></p>

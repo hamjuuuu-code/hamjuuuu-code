@@ -8,7 +8,7 @@ const FAIL_WINDOW = 15 * 60 * 1000, LOCK_MS = 15 * 60 * 1000;
 const MAX_EMAIL_FAILS = 4, MAX_IP_FAILS = 30; // IP limit is high so one shared Wi-Fi isn't locked by one person
 
 const SEC_HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -1180,10 +1180,785 @@ async function dashboard(env, user) {
   const a = await env.DB.prepare(`SELECT COUNT(DISTINCT d.id) AS days, COUNT(m.status) AS marked, COUNT(CASE WHEN m.status IN ('present', 'late') THEN 1 END) AS present,
       (SELECT COUNT(*) FROM batches x JOIN programs p ON p.id = x.program_id WHERE x.archived = 0 AND p.archived = 0) AS batches
     FROM att_days d LEFT JOIN att_marks m ON m.day_id = d.id WHERE d.date = ?`).bind(dhakaToday()).first();
-  const d = { students: c.n, admittedMonth: c.m, attendance: a.marked ? Math.round((a.present * 100) / a.marked) : null, attDays: a.days, attBatches: a.batches, classes: [] };
+  const d = { students: c.n, admittedMonth: c.m, attendance: a.marked ? Math.round((a.present * 100) / a.marked) : null, attDays: a.days, attBatches: a.batches, classes: await rtToday(env, user) };
   if (user.role === 'owner') Object.assign(d, await dashMoney(env));
   return d;
 }
+
+
+// --- Step 11: routine (weekly notebook per batch). Days 0 = Sat … 6 = Fri. Times are 'HH:MM' (24 h, Bangladesh time).
+const RT_PATTERNS = { all: [0, 1, 2, 3, 4, 5, 6], smw: [0, 2, 4], stt: [1, 3, 5] };
+const RT_MAX_PERIODS = 12;
+const rtDays = (r) => RT_PATTERNS[r.pattern].filter((d) => !(d === 6 && r.fri));
+const rtMin = (v) => { const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(v || ''); return m ? +m[1] * 60 + +m[2] : null; };
+const rtKey = (c) => c.t ? 's' + c.t : c.tn ? 'n' + c.tn.toLowerCase() : '';
+const dhakaDow = () => (new Date(dhakaToday() + 'T00:00:00Z').getUTCDay() + 1) % 7; // JS Sun=0 → our Sat=0
+
+async function rtTeachers(env) {
+  const { results } = await env.DB.prepare("SELECT id, name FROM staff WHERE active = 1 AND role IN ('teacher', 'owner') ORDER BY role = 'owner', name").all();
+  return results;
+}
+// Live routines (archived batches/programs left out), parsed.
+async function rtAll(env) {
+  const { results } = await env.DB.prepare(`SELECT r.batch_id, r.data, x.name, x.class, p.name AS program FROM routines r
+    JOIN batches x ON x.id = r.batch_id JOIN programs p ON p.id = x.program_id WHERE x.archived = 0 AND p.archived = 0`).all();
+  return results.map((r) => ({ ...r, data: JSON.parse(r.data) }));
+}
+// Every teacher slot of the other batches: [{ d, s, e, k, b (batch label), sub, tn }]
+function rtBusy(all, skip) {
+  const out = [];
+  for (const r of all) {
+    if (r.batch_id === skip) continue;
+    const days = rtDays(r.data), label = { program: r.program, class: r.class, name: r.name };
+    for (const p of r.data.periods) for (const d of days) { const c = p.c[d]; const k = c && rtKey(c);
+      if (k) out.push({ d, s: p.s, e: p.e, k, b: label, sub: c.sub, tn: c.tn }); }
+  }
+  return out;
+}
+function rtClashes(data, busy) {
+  const out = [], days = rtDays(data);
+  data.periods.forEach((p, pi) => { for (const d of days) { const c = p.c[d], k = c && rtKey(c); if (!k) continue;
+    const s = rtMin(p.s), e = rtMin(p.e);
+    for (const o of busy) if (o.d === d && o.k === k && rtMin(o.s) < e && s < rtMin(o.e)) out.push({ p: pi, d, tn: c.tn, b: o.b, s: o.s, e: o.e }); } });
+  return out;
+}
+// Clean and check a routine sent by the browser. Returns [data] or [null, field].
+function rtClean(v, teachers) {
+  if (!v || typeof v !== 'object' || !RT_PATTERNS[v.pattern] || !Array.isArray(v.periods)) return [null, 'routine'];
+  if (v.periods.length < 1 || v.periods.length > RT_MAX_PERIODS) return [null, 'periods'];
+  const data = { pattern: v.pattern, fri: v.fri ? 1 : 0, shift: clean(v.shift, 20), periods: [] };
+  if (data.shift.length > 20) return [null, 'shift'];
+  const days = rtDays(data), names = new Map(teachers.map((x) => [x.id, x.name]));
+  for (const p of v.periods) {
+    if (!p || typeof p !== 'object') return [null, 'routine'];
+    const s = rtMin(p.s), e = rtMin(p.e);
+    if (s == null || e == null || e <= s) return [null, 'time'];
+    const c = {};
+    for (const d of days) {
+      const x = p.c && p.c[d]; if (!x || typeof x !== 'object') continue;
+      const sub = clean(x.sub, 40); if (!sub) continue;
+      if (sub.length > 40) return [null, 'subject'];
+      let t = 0, tn = '';
+      if (x.t) { if (!names.has(x.t)) return [null, 'teacher']; t = x.t; tn = names.get(t); }
+      else { tn = clean(x.tn, 40); if (tn.length > 40) return [null, 'teacher']; }
+      c[d] = { sub, t, tn };
+    }
+    data.periods.push({ s: p.s, e: p.e, c });
+  }
+  data.periods.sort((a, b) => rtMin(a.s) - rtMin(b.s));
+  for (let i = 1; i < data.periods.length; i++) if (rtMin(data.periods[i].s) < rtMin(data.periods[i - 1].e)) return [null, 'overlap'];
+  return [data];
+}
+
+async function routineGet(req, env, user) {
+  const id = Number(new URL(req.url).searchParams.get('batch'));
+  if (!idOk(id)) return bad('batch');
+  const b = await env.DB.prepare(`SELECT x.id, x.name, x.class, p.name AS program FROM batches x JOIN programs p ON p.id = x.program_id
+    WHERE x.id = ? AND x.archived = 0 AND p.archived = 0`).bind(id).first();
+  if (!b) return json({ error: 'not_found' }, 404);
+  const r = await env.DB.prepare('SELECT r.data, r.ver, r.updated_at, s.name AS by FROM routines r LEFT JOIN staff s ON s.id = r.updated_by WHERE r.batch_id = ?').bind(id).first();
+  const out = { batch: b, routine: r ? JSON.parse(r.data) : null, ver: r ? r.ver : 0, updated: r ? { at: r.updated_at, by: r.by } : null };
+  if (user.role === 'owner') Object.assign(out, { teachers: await rtTeachers(env), busy: rtBusy(await rtAll(env), id) });
+  return json(out);
+}
+
+async function routineSave(req, env, user, body) {
+  const id = body.batch;
+  if (!idOk(id)) return bad('batch');
+  if (!Number.isInteger(body.ver) || body.ver < 0) return bad('ver');
+  if (!await env.DB.prepare('SELECT 1 FROM batches x JOIN programs p ON p.id = x.program_id WHERE x.id = ? AND x.archived = 0 AND p.archived = 0').bind(id).first())
+    return json({ error: 'not_found' }, 404);
+  const [data, field] = rtClean(body.routine, await rtTeachers(env));
+  if (!data) return bad(field);
+  const clashes = rtClashes(data, rtBusy(await rtAll(env), id));
+  if (clashes.length) return json({ error: 'clash', clashes }, 409);
+  const now = Date.now(), txt = JSON.stringify(data);
+  const res = body.ver === 0
+    ? await env.DB.prepare('INSERT INTO routines (batch_id, data, ver, updated_by, updated_at) VALUES (?, ?, 1, ?, ?) ON CONFLICT (batch_id) DO NOTHING').bind(id, txt, user.id, now).run()
+    : await env.DB.prepare('UPDATE routines SET data = ?, ver = ver + 1, updated_by = ?, updated_at = ? WHERE batch_id = ? AND ver = ?').bind(txt, user.id, now, id, body.ver).run();
+  if (!res.meta.changes) return json({ error: 'changed' }, 409);
+  await audit(env, user.id, 'routine_save', String(id)).run();
+  return json({ ok: true, ver: body.ver + 1, routine: data });
+}
+
+// Today's classes for the dashboard (teachers: only their own).
+async function rtToday(env, user) {
+  const d = dhakaDow(), out = [];
+  for (const r of await rtAll(env)) {
+    if (!rtDays(r.data).includes(d)) continue;
+    for (const p of r.data.periods) { const c = p.c[d];
+      if (c && (user.role !== 'teacher' || c.t === user.id)) out.push({ s: p.s, e: p.e, sub: c.sub, tn: c.tn, batch: r.batch_id, program: r.program, class: r.class, name: r.name }); }
+  }
+  return out.sort((a, b) => a.s.localeCompare(b.s) || a.batch - b.batch).slice(0, 12);
+}
+
+
+// --- Step 12: exams and results. Owner, office and teachers create exams and enter marks; any of them can lock, unlock and change locked marks (changes to locked marks go to the audit log).
+// Totals, grades and merit order are worked out in the browser from these raw marks (one place, same for sheet and cards).
+const EX_KINDS = ['weekly', 'monthly', 'model'], EX_STAFF = ['owner', 'office', 'teacher'];
+const exRow = (env, id) => env.DB.prepare(`SELECT e.*, s.name AS locked_name FROM exams e LEFT JOIN staff s ON s.id = e.locked_by
+  JOIN batches x ON x.id = e.batch_id JOIN programs p ON p.id = x.program_id WHERE e.id = ? AND x.archived = 0 AND p.archived = 0`).bind(id).first();
+const exOut = (e) => ({ id: e.id, batch: e.batch_id, kind: e.kind, name: e.name, date: e.date, papers: JSON.parse(e.papers), locked: e.locked_at ? { at: e.locked_at, by: e.locked_name } : null });
+function exPapers(v) {
+  if (!Array.isArray(v) || v.length < 1 || v.length > 15) return null;
+  const out = [];
+  for (const p of v) { const n = clean(p && p.n, 40), m = p && p.m;
+    if (!n || n.length > 40 || !Number.isInteger(m) || m < 1 || m > 1000) return null; out.push({ n, m }); }
+  return out;
+}
+async function examList(req, env) {
+  const q = new URL(req.url).searchParams, id = Number(q.get('batch'));
+  const b = idOk(id) && await batchRow(env, id);
+  if (!b || b.archived) return json({ error: 'not_found' }, 404);
+  const { results } = await env.DB.prepare(`SELECT e.*, s.name AS locked_name, (SELECT COUNT(*) FROM exam_marks m WHERE m.exam_id = e.id) AS n
+    FROM exams e LEFT JOIN staff s ON s.id = e.locked_by WHERE e.batch_id = ? ORDER BY e.date DESC, e.id DESC`).bind(id).all();
+  const r = await env.DB.prepare('SELECT data FROM routines WHERE batch_id = ?').bind(id).first(); // paper names suggested from the routine
+  const subs = r ? [...new Set(JSON.parse(r.data).periods.flatMap((p) => Object.values(p.c).map((c) => c.sub)))] : [];
+  return json({ batch: b, exams: results.map((e) => ({ ...exOut(e), entered: e.n })), subjects: subs });
+}
+async function examStudents(env, e, user) {
+  const desk = user.role !== 'teacher';
+  const [st, mk] = (await env.DB.batch([
+    env.DB.prepare(`SELECT id, roll, year, COALESCE(NULLIF(name_bn, ''), name_en) AS name${desk ? ', sid' : ''} FROM students WHERE batch_id = ? AND adm_date <= ? ORDER BY year DESC, roll`).bind(e.batch_id, e.date),
+    env.DB.prepare('SELECT student_id AS s, paper AS p, marks AS v, absent AS a FROM exam_marks WHERE exam_id = ?').bind(e.id),
+  ])).map((x) => x.results);
+  return { students: st, marks: mk };
+}
+async function examGet(req, env, user) {
+  const id = Number(new URL(req.url).searchParams.get('id'));
+  const e = idOk(id) && await exRow(env, id);
+  if (!e) return json({ error: 'not_found' }, 404);
+  return json({ exam: exOut(e), batch: await batchRow(env, e.batch_id), ...await examStudents(env, e, user) });
+}
+// Monthly card data: every exam of the batch in that month plus the month's attendance per student.
+async function examMonth(req, env, user) {
+  const q = new URL(req.url).searchParams, id = Number(q.get('batch')), m = q.get('month') || '';
+  const b = idOk(id) && await batchRow(env, id);
+  if (!b || b.archived) return json({ error: 'not_found' }, 404);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) return bad('month');
+  const desk = user.role !== 'teacher';
+  const [ex, st, mk, at] = (await env.DB.batch([
+    env.DB.prepare("SELECT * FROM exams WHERE batch_id = ? AND substr(date, 1, 7) = ? ORDER BY date, id").bind(id, m),
+    env.DB.prepare(`SELECT id, roll, year, adm_date, COALESCE(NULLIF(name_bn, ''), name_en) AS name${desk ? ', sid' : ''} FROM students WHERE batch_id = ? AND substr(adm_date, 1, 7) <= ? ORDER BY year DESC, roll`).bind(id, m),
+    env.DB.prepare(`SELECT m.exam_id AS e, m.student_id AS s, m.paper AS p, m.marks AS v, m.absent AS a FROM exam_marks m JOIN exams x ON x.id = m.exam_id
+      WHERE x.batch_id = ? AND substr(x.date, 1, 7) = ?`).bind(id, m),
+    env.DB.prepare(`SELECT k.student_id AS s, COUNT(*) AS days, COUNT(CASE WHEN k.status IN ('present', 'late') THEN 1 END) AS present
+      FROM att_marks k JOIN att_days d ON d.id = k.day_id WHERE d.batch_id = ? AND substr(d.date, 1, 7) = ? GROUP BY k.student_id`).bind(id, m),
+  ])).map((x) => x.results);
+  return json({ batch: b, month: m, exams: ex.map(exOut), students: st, marks: mk, attendance: at });
+}
+async function examSave(req, env, user, b) {
+  const papers = exPapers(b.papers), name = clean(b.name, 60);
+  if (!EX_KINDS.includes(b.kind)) return bad('kind');
+  if (!name || name.length > 60) return bad('name');
+  if (!dateOk(b.date) || b.date > dhakaToday().slice(0, 4) + '-12-31' || b.date < '2020-01-01') return bad('date');
+  if (!papers) return bad('papers');
+  if (b.id) {
+    const e = idOk(b.id) && await exRow(env, b.id);
+    if (!e) return json({ error: 'not_found' }, 404);
+    if (e.locked_at) return json({ error: 'locked' }, 409);
+    const { results } = await env.DB.prepare('SELECT paper, MAX(marks) AS top FROM exam_marks WHERE exam_id = ? GROUP BY paper').bind(e.id).all();
+    for (const r of results) { if (!papers[r.paper]) return bad('paper_used'); if (r.top != null && r.top > papers[r.paper].m) return bad('max_low'); }
+    await env.DB.batch([env.DB.prepare('UPDATE exams SET kind = ?, name = ?, date = ?, papers = ? WHERE id = ?').bind(b.kind, name, b.date, JSON.stringify(papers), e.id),
+      audit(env, user.id, 'exam_edit', name)]);
+    return json({ ok: true, id: e.id });
+  }
+  const x = idOk(b.batch) && await batchRow(env, b.batch);
+  if (!x || x.archived) return bad('batch');
+  const r = await env.DB.prepare('INSERT INTO exams (batch_id, kind, name, date, papers, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id')
+    .bind(b.batch, b.kind, name, b.date, JSON.stringify(papers), user.id, Date.now()).first();
+  await audit(env, user.id, 'exam_add', name).run();
+  return json({ ok: true, id: r.id });
+}
+// marks: [{ s: student id, p: paper index, v: number | null (clear) | 'A' (absent) }]
+async function examMarks(req, env, user, b) {
+  const e = idOk(b.id) && await exRow(env, b.id);
+  if (!e) return json({ error: 'not_found' }, 404);
+  if (!Array.isArray(b.marks) || !b.marks.length || b.marks.length > 3000) return bad('marks');
+  const papers = JSON.parse(e.papers);
+  const ok = new Set((await env.DB.prepare('SELECT id FROM students WHERE batch_id = ? AND adm_date <= ?').bind(e.batch_id, e.date).all()).results.map((r) => r.id));
+  const now = Date.now(), stmts = [];
+  for (const m of b.marks) {
+    if (!m || !ok.has(m.s) || !Number.isInteger(m.p) || !papers[m.p]) return bad('marks');
+    if (m.v === null) { stmts.push(env.DB.prepare('DELETE FROM exam_marks WHERE exam_id = ? AND student_id = ? AND paper = ?').bind(e.id, m.s, m.p)); continue; }
+    const absent = m.v === 'A';
+    if (!absent && !(typeof m.v === 'number' && Number.isFinite(m.v) && m.v >= 0 && m.v <= papers[m.p].m && Math.round(m.v * 100) === m.v * 100)) return bad('value');
+    stmts.push(env.DB.prepare(`INSERT INTO exam_marks (exam_id, student_id, paper, marks, absent, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (exam_id, student_id, paper) DO UPDATE SET marks = excluded.marks, absent = excluded.absent, by = excluded.by, at = excluded.at`)
+      .bind(e.id, m.s, m.p, absent ? null : m.v, absent ? 1 : 0, user.id, now));
+  }
+  if (e.locked_at) stmts.push(audit(env, user.id, 'exam_fix', e.name));
+  await env.DB.batch(stmts);
+  return json({ ok: true });
+}
+async function examLock(req, env, user, b) {
+  const e = idOk(b.id) && await exRow(env, b.id);
+  if (!e) return json({ error: 'not_found' }, 404);
+  if (b.on && e.locked_at) return json({ ok: true });
+  await env.DB.batch([env.DB.prepare('UPDATE exams SET locked_at = ?, locked_by = ? WHERE id = ?').bind(b.on ? Date.now() : null, b.on ? user.id : null, e.id),
+    audit(env, user.id, b.on ? 'exam_lock' : 'exam_unlock', e.name)]);
+  return json({ ok: true });
+}
+const EX_GET = { '/api/exams': examList, '/api/exam': examGet, '/api/exams/month': examMonth };
+const EX_POST = { '/api/exam/save': [examSave, EX_STAFF], '/api/exam/marks': [examMarks, EX_STAFF], '/api/exam/lock': [examLock, EX_STAFF] };
+
+
+// --- Step 13a: notices. Owner and office write; teachers read and print; owner deletes.
+const NT_STAFF = ['owner', 'office', 'teacher'];
+const ntOut = (n) => ({ id: n.id, ref: [n.year, n.seq], kind: n.kind, date: n.date, title: n.title, body: n.body, sign: n.sign, urgent: !!n.urgent, batches: JSON.parse(n.batches), by: n.by, at: n.updated_at });
+async function noticeList(req, env) {
+  const { results } = await env.DB.prepare('SELECT n.*, s.name AS by FROM notices n LEFT JOIN staff s ON s.id = n.created_by ORDER BY n.date DESC, n.id DESC LIMIT 200').all();
+  return json({ notices: results.map(ntOut) });
+}
+async function noticeSave(req, env, user, b) {
+  const title = clean(b.title, 120), sign = clean(b.sign, 80), body = typeof b.body === 'string' ? b.body.replace(/\r\n?/g, '\n').trim() : '';
+  if (!['notice', 'event'].includes(b.kind)) return bad('kind');
+  if (!dateOk(b.date)) return bad('date');
+  if (!title || title.length > 120) return bad('title');
+  if (!body || body.length > 4000) return bad('body');
+  if (sign.length > 80) return bad('sign');
+  const urgent = b.urgent ? 1 : 0, ids = Array.isArray(b.batches) ? [...new Set(b.batches)] : [];
+  if (ids.length > 100 || !ids.every(idOk)) return bad('batches');
+  if (ids.length) { const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM batches WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).first();
+    if (n.n !== ids.length) return bad('batches'); }
+  const batches = JSON.stringify(urgent ? ids : []), now = Date.now();
+  if (b.id) {
+    if (!idOk(b.id)) return bad('id');
+    const r = await env.DB.prepare('UPDATE notices SET kind = ?, date = ?, title = ?, body = ?, sign = ?, urgent = ?, batches = ?, updated_at = ? WHERE id = ?')
+      .bind(b.kind, b.date, title, body, sign, urgent, batches, now, b.id).run();
+    if (!r.meta.changes) return json({ error: 'not_found' }, 404);
+    await audit(env, user.id, 'notice_edit', title).run();
+    return json({ ok: true, id: b.id });
+  }
+  const year = +b.date.slice(0, 4);
+  const r = await env.DB.prepare(`INSERT INTO notices (year, seq, kind, date, title, body, sign, urgent, batches, created_by, created_at, updated_at)
+    SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10 FROM notices WHERE year = ?1 RETURNING id, seq`)
+    .bind(year, b.kind, b.date, title, body, sign, urgent, batches, user.id, now).first();
+  await audit(env, user.id, 'notice_add', title).run();
+  return json({ ok: true, id: r.id, ref: [year, r.seq] });
+}
+async function noticeDelete(req, env, user, b) {
+  const n = idOk(b.id) && await env.DB.prepare('SELECT title FROM notices WHERE id = ?').bind(b.id).first();
+  if (!n) return json({ error: 'not_found' }, 404);
+  await env.DB.batch([env.DB.prepare('DELETE FROM notices WHERE id = ?').bind(b.id), audit(env, user.id, 'notice_delete', n.title)]);
+  return json({ ok: true });
+}
+const NT_POST = { '/api/notice/save': [noticeSave, DESK], '/api/notice/delete': [noticeDelete, 'owner'] };
+
+// --- Step 13b: reports (read-only). Dues and student history: owner + office. Attendance: all three roles. Money totals reuse /api/accounts (owner).
+// GET /api/report/dues?batch= (optional) → every student with dues up to this month, oldest due month and guardian phone.
+async function reportDues(req, env) {
+  const raw = new URL(req.url).searchParams.get('batch'), id = raw ? Number(raw) : 0;
+  if (raw && !idOk(id)) return bad('batch');
+  const { results: batches } = await env.DB.prepare(`SELECT x.id, x.name, x.class, p.name AS program FROM batches x JOIN programs p ON p.id = x.program_id
+    WHERE x.archived = 0 AND p.archived = 0 ORDER BY p.id, CAST(x.class AS INTEGER) = 0, CAST(x.class AS INTEGER), x.class, x.id`).all();
+  const live = new Set(batches.map((b) => b.id));
+  if (id && !live.has(id)) return json({ error: 'not_found' }, 404);
+  const { students } = await feeState(env, id ? 's.batch_id = ?' : '1', id ? [id] : []);
+  const cur = curMonth(), owing = students.filter((s) => s.balance > 0 && live.has(s.batch_id));
+  const ph = owing.length ? (await env.DB.prepare(`SELECT id, gphone, phone FROM students${id ? ' WHERE batch_id = ?' : ''}`).bind(...(id ? [id] : [])).all()).results : [];
+  const P = new Map(ph.map((r) => [r.id, r.gphone || r.phone]));
+  return json({ month: cur, batches: id ? batches.filter((b) => b.id === id) : batches,
+    students: owing.map((s) => { const due = s.months.filter((x) => x.due && x.m <= cur);
+      return { id: s.id, sid: s.sid, roll: s.roll, name: s.name, batch: s.batch_id, phone: P.get(s.id) || '', balance: tk100(s.balance), months: due.length, from: due[0]?.m || null }; }) });
+}
+// GET /api/report/att?batch=&month= → the batch's attendance days in that month and every mark (one grid).
+async function reportAtt(req, env, user) {
+  const q = new URL(req.url).searchParams, id = Number(q.get('batch')), m = monthOk(q.get('month') || '', 600, 0);
+  if (!m) return bad('month');
+  const b = idOk(id) && await batchRow(env, id);
+  if (!b || b.archived) return json({ error: 'not_found' }, 404);
+  const desk = user.role !== 'teacher';
+  const [days, st, mk] = (await env.DB.batch([
+    env.DB.prepare('SELECT id, date, locked_at IS NOT NULL AS locked FROM att_days WHERE batch_id = ? AND substr(date, 1, 7) = ? ORDER BY date').bind(id, m),
+    env.DB.prepare(`SELECT id, roll, year, COALESCE(NULLIF(name_bn, ''), name_en) AS name${desk ? ', sid' : ''} FROM students WHERE batch_id = ? AND substr(adm_date, 1, 7) <= ? ORDER BY year DESC, roll`).bind(id, m),
+    env.DB.prepare(`SELECT k.day_id AS d, k.student_id AS s, k.status AS v FROM att_marks k JOIN att_days d ON d.id = k.day_id WHERE d.batch_id = ? AND substr(d.date, 1, 7) = ?`).bind(id, m),
+  ])).map((x) => x.results);
+  return json({ batch: b, month: m, days: days.map((d) => ({ ...d, locked: !!d.locked })), students: st, marks: mk });
+}
+// GET /api/report/student?id= → profile, attendance per month and every exam of the student's batch (with the batch's marks so merit is worked out the same way as the result sheet).
+async function reportStudent(req, env) {
+  const id = Number(new URL(req.url).searchParams.get('id'));
+  if (!idOk(id)) return bad('id');
+  const s = await env.DB.prepare(`SELECT id, sid, batch_id, year, roll, adm_date, COALESCE(NULLIF(name_bn, ''), name_en) AS name, name_en, guardian, gphone, phone, school FROM students WHERE id = ?`).bind(id).first();
+  if (!s) return json({ error: 'not_found' }, 404);
+  const [att, ex, mates, mk] = (await env.DB.batch([
+    env.DB.prepare(`SELECT substr(d.date, 1, 7) AS m, COUNT(*) AS days, COUNT(CASE WHEN k.status = 'present' THEN 1 END) AS present, COUNT(CASE WHEN k.status = 'late' THEN 1 END) AS late,
+      COUNT(CASE WHEN k.status = 'absent' THEN 1 END) AS absent, COUNT(CASE WHEN k.status = 'leave' THEN 1 END) AS leave
+      FROM att_marks k JOIN att_days d ON d.id = k.day_id WHERE k.student_id = ? GROUP BY m ORDER BY m DESC`).bind(id),
+    env.DB.prepare('SELECT * FROM exams WHERE batch_id = ? AND date >= ? ORDER BY date DESC, id DESC LIMIT 100').bind(s.batch_id, s.adm_date),
+    env.DB.prepare('SELECT id, adm_date FROM students WHERE batch_id = ?').bind(s.batch_id),
+    env.DB.prepare('SELECT m.exam_id AS e, m.student_id AS s, m.paper AS p, m.marks AS v, m.absent AS a FROM exam_marks m JOIN exams x ON x.id = m.exam_id WHERE x.batch_id = ? AND x.date >= ?').bind(s.batch_id, s.adm_date),
+  ])).map((x) => x.results);
+  const { batch_id, ...pub } = s;
+  return json({ student: { ...pub, batch: await batchRow(env, batch_id) }, attendance: att, exams: ex.map(exOut), mates, marks: mk });
+}
+const RP_GET = { '/api/report/dues': [reportDues, DESK], '/api/report/att': [reportAtt, ALL3], '/api/report/student': [reportStudent, DESK] };
+
+// --- Step 13c: Messages / SMS. REAL SENDING IS OFF: a "send" only records a dry run; no request ever goes to a provider. Owner + office write messages; settings are owner-only.
+const SMS_KINDS = ['due', 'result', 'notice', 'custom'];
+const SMS_TPL = {
+  due: 'SRS: {name}-এর বকেয়া ৳{due} ({months} মাস)। দ্রুত পরিশোধ করুন।',
+  result: 'SRS: {exam}-এ {name} পেয়েছে {total}/{full}, GPA {gpa}, মেধাক্রম {merit}।',
+  notice: 'SRS নোটিশ: {title}। {body}',
+};
+const SMS_MAX = 2000, SMS_TEXT = 1000;
+const smsPhone = (s) => { let d = String(s || '').replace(/\D/g, ''); if (d.startsWith('880')) d = d.slice(2); return /^01[3-9]\d{8}$/.test(d) ? d : null; };
+// Bangla (or any non-GSM character) → UCS-2: 70 in one SMS, 67 per part when longer. Plain English: 160 / 153. An estimate only (the provider counts).
+function smsSegs(text) {
+  const n = text.length, uni = /[^\x0A\x0D\x20-\x7E£¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ¡ÄÖÑÜ§¿äöñüà]/.test(text);
+  return uni ? (n <= 70 ? 1 : Math.ceil(n / 67)) : (n <= 160 ? 1 : Math.ceil(n / 153));
+}
+const smsFill = (tpl, v) => tpl.replace(/\{(\w+)\}/g, (m, k) => (k in v ? String(v[k]) : m)).trim();
+const bnNum = (v) => String(v).replace(/\d/g, (d) => '০১২৩৪৫৬৭৮৯'[d]);
+const SMS_GRADES = [[80, 5], [70, 4], [60, 3.5], [50, 3], [40, 2], [33, 1], [0, 0]];
+async function smsTemplates(env) {
+  const { results } = await env.DB.prepare('SELECT key, body FROM sms_templates').all();
+  return { ...SMS_TPL, ...Object.fromEntries(results.filter((r) => SMS_TPL[r.key]).map((r) => [r.key, r.body])) };
+}
+// Same merit rule as the result sheet: only complete students are ranked; equal totals share a rank.
+function smsExamCalc(papers, students, marks) {
+  const by = new Map(marks.map((m) => [`${m.s}:${m.p}`, m.a ? 'A' : m.v])), full = papers.reduce((a, p) => a + p.m, 0);
+  const rows = students.map((s) => { const v = papers.map((_, i) => by.get(`${s.id}:${i}`)), complete = v.every((x) => typeof x === 'number');
+    const total = v.reduce((a, x) => a + (typeof x === 'number' ? x : 0), 0);
+    const gpa = complete ? v.reduce((a, x, i) => a + SMS_GRADES.find(([min]) => x * 100 / papers[i].m >= min)[1], 0) / v.length : null;
+    return { s, total, full, complete, gpa }; });
+  for (const r of rows) r.rank = r.complete ? 1 + rows.filter((o) => o.complete && o.total > r.total + 1e-9).length : null;
+  return rows;
+}
+const studentSql = `SELECT s.id, s.batch_id, s.adm_date, COALESCE(NULLIF(s.name_bn, ''), s.name_en) AS name, s.gphone, s.phone FROM students s JOIN batches x ON x.id = s.batch_id JOIN programs p ON p.id = x.program_id WHERE x.archived = 0 AND p.archived = 0`;
+// Works out every recipient and their own text. b = {kind, text, student?, batches?, exam?, notice?}
+async function smsBuild(env, b) {
+  if (!SMS_KINDS.includes(b.kind)) return { field: 'kind' };
+  const text = typeof b.text === 'string' ? b.text.replace(/\r\n?/g, '\n').trim() : '';
+  if (!text || text.length > SMS_TEXT) return { field: 'text' };
+  const one = b.student != null ? b.student : null, ids = Array.isArray(b.batches) ? [...new Set(b.batches)] : [];
+  if (one != null && !idOk(one)) return { field: 'student' };
+  if (ids.length > 100 || !ids.every(idOk)) return { field: 'batches' };
+  let list = [], target = '', vars = () => ({});
+  if (b.kind === 'result') {
+    const e = idOk(b.exam) && await env.DB.prepare(`SELECT e.* FROM exams e JOIN batches x ON x.id = e.batch_id JOIN programs p ON p.id = x.program_id WHERE e.id = ? AND x.archived = 0 AND p.archived = 0`).bind(b.exam).first();
+    if (!e) return { field: 'exam' };
+    const [st, mk] = (await env.DB.batch([env.DB.prepare(`${studentSql} AND s.batch_id = ? AND s.adm_date <= ? ORDER BY s.year DESC, s.roll`).bind(e.batch_id, e.date),
+      env.DB.prepare('SELECT student_id AS s, paper AS p, marks AS v, absent AS a FROM exam_marks WHERE exam_id = ?').bind(e.id)])).map((r) => r.results);
+    const rows = smsExamCalc(JSON.parse(e.papers), st, mk), R = new Map(rows.map((r) => [r.s.id, r]));
+    list = one != null ? st.filter((s) => s.id === one) : st;
+    if (one != null && !list.length) return { field: 'student' };
+    target = `${e.name}${one != null ? ' · ' + (list[0]?.name || '') : ''}`;
+    vars = (s) => { const r = R.get(s.id); return { exam: e.name, total: r.complete ? bnNum(Math.round(r.total * 100) / 100) : 'অসম্পূর্ণ', full: bnNum(r.full),
+      gpa: r.gpa == null ? '—' : bnNum(r.gpa.toFixed(2)), merit: r.rank ? bnNum(r.rank) : '—' }; };
+  } else {
+    let note = null;
+    if (b.kind === 'notice') { note = idOk(b.notice) && await env.DB.prepare('SELECT title, body FROM notices WHERE id = ?').bind(b.notice).first(); if (!note) return { field: 'notice' }; }
+    if (one == null && !ids.length) return { field: 'batches' }; // no "everyone" default
+    if (one != null) list = (await env.DB.prepare(`${studentSql} AND s.id = ?`).bind(one).all()).results;
+    else list = (await env.DB.prepare(`${studentSql} AND s.batch_id IN (${ids.map(() => '?').join(',')}) ORDER BY s.batch_id, s.year DESC, s.roll`).bind(...ids).all()).results;
+    if (one != null && !list.length) return { field: 'student' };
+    if (one == null) { const { results: bs } = await env.DB.prepare(`SELECT x.name, x.class, p.name AS program FROM batches x JOIN programs p ON p.id = x.program_id WHERE x.id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all();
+      if (bs.length !== ids.length) return { field: 'batches' }; target = bs.map(batchLabel).join(', '); }
+    else target = list[0].name;
+    if (b.kind === 'due') {
+      const { students } = await feeState(env, one != null ? 's.id = ?' : `s.batch_id IN (${ids.map(() => '?').join(',')})`, one != null ? [one] : ids, one ?? undefined);
+      const cur = curMonth(), D = new Map(students.filter((s) => s.balance > 0).map((s) => [s.id, s]));
+      list = list.filter((s) => D.has(s.id)); // fully paid → skipped
+      vars = (s) => { const f = D.get(s.id); return { due: bnNum(tk100(f.balance)), months: bnNum(f.months.filter((x) => x.due && x.m <= cur).length) }; };
+    } else if (note) vars = () => ({ title: note.title, body: note.body });
+  }
+  if (list.length > SMS_MAX) return { field: 'too_many' };
+  const out = [], skipped = [];
+  for (const s of list) { const phone = smsPhone(s.gphone || s.phone);
+    if (!phone) { skipped.push(s.name); continue; }
+    const t = smsFill(text, { name: s.name, ...vars(s) }).slice(0, 1600); out.push({ id: s.id, name: s.name, phone, text: t, segments: smsSegs(t) }); }
+  return { kind: b.kind, text, target, msgs: out, skipped };
+}
+const smsSum = (r) => ({ n: r.msgs.length, segments: r.msgs.reduce((a, m) => a + m.segments, 0), max: Math.max(0, ...r.msgs.map((m) => m.segments)), skipped: r.skipped,
+  sample: r.msgs.slice(0, 5).map(({ name, phone, text, segments }) => ({ name, phone: phone.slice(0, 3) + '•••••' + phone.slice(-3), text, segments })) });
+async function smsPreview(req, env, user, b) {
+  const r = await smsBuild(env, b);
+  return r.field ? bad(r.field) : json({ ok: true, live: false, ...smsSum(r) });
+}
+// Records the messages as a dry run. b.confirm = the count the person saw; if the list changed meanwhile → 409 (preview again).
+async function smsRecord(env, userId, r, kind = r.kind) {
+  const sum = smsSum(r), now = Date.now();
+  const s = await env.DB.prepare('INSERT INTO sms_sends (kind, target, text, n, segments, status, by_id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
+    .bind(kind, r.target.slice(0, 300), r.text, sum.n, sum.segments, 'dry_run', userId, now).first();
+  const ins = r.msgs.map((m) => env.DB.prepare('INSERT INTO sms_msgs (send_id, student_id, name, phone, text, segments, status) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(s.id, m.id, m.name, m.phone, m.text, m.segments, 'dry_run'));
+  for (let i = 0; i < ins.length; i += 50) await env.DB.batch(ins.slice(i, i + 50));
+  return { id: s.id, ...sum };
+}
+async function smsSend(req, env, user, b) {
+  const r = await smsBuild(env, b);
+  if (r.field) return bad(r.field);
+  if (!r.msgs.length) return bad('empty');
+  if (b.confirm !== r.msgs.length) return json({ error: 'changed', n: r.msgs.length }, 409);
+  const out = await smsRecord(env, user.id, r);
+  await audit(env, user.id, 'sms_dry', `${r.target} · ${out.n}`).run();
+  return json({ ok: true, status: 'dry_run', id: out.id, n: out.n, segments: out.segments });
+}
+async function smsHome(req, env, user) {
+  const [set, hist] = (await env.DB.batch([env.DB.prepare('SELECT provider, sender, key_tail, key_enc IS NOT NULL AS has_key, remind, updated_at FROM sms_settings WHERE id = 1'),
+    env.DB.prepare('SELECT s.id, s.kind, s.target, s.n, s.segments, s.status, s.at, f.name AS by FROM sms_sends s LEFT JOIN staff f ON f.id = s.by_id ORDER BY s.id DESC LIMIT 100')])).map((r) => r.results);
+  const st = set[0], own = user.role === 'owner';
+  return json({ live: false, templates: await smsTemplates(env), defaults: SMS_TPL, history: hist,
+    settings: own ? { provider: st.provider, sender: st.sender, key: st.has_key ? '••••' + st.key_tail : '', remind: !!st.remind, updated_at: st.updated_at } : { remind: !!st.remind } });
+}
+async function smsSendGet(req, env) {
+  const id = Number(new URL(req.url).searchParams.get('id'));
+  const s = idOk(id) && await env.DB.prepare('SELECT s.*, f.name AS by FROM sms_sends s LEFT JOIN staff f ON f.id = s.by_id WHERE s.id = ?').bind(id).first();
+  if (!s) return json({ error: 'not_found' }, 404);
+  const { results } = await env.DB.prepare('SELECT name, phone, text, segments, status FROM sms_msgs WHERE send_id = ? ORDER BY id').bind(id).all();
+  const { by_id, ...pub } = s;
+  return json({ send: pub, msgs: results });
+}
+async function smsTemplate(req, env, user, b) {
+  if (!SMS_TPL[b.key]) return bad('key');
+  const body = typeof b.body === 'string' ? b.body.replace(/\r\n?/g, '\n').trim() : '';
+  if (b.reset) await env.DB.prepare('DELETE FROM sms_templates WHERE key = ?').bind(b.key).run();
+  else { if (!body || body.length > SMS_TEXT) return bad('body');
+    await env.DB.prepare('INSERT INTO sms_templates (key, body, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(key) DO UPDATE SET body = ?2, updated_by = ?3, updated_at = ?4').bind(b.key, body, user.id, Date.now()).run(); }
+  await audit(env, user.id, 'sms_template', b.key).run();
+  return json({ ok: true, templates: await smsTemplates(env) });
+}
+// Owner: provider name, sender and API key. The key is sealed and never sent back (only ••••last4). Blank key = keep; clearKey = remove.
+async function smsSettings(req, env, user, b) {
+  const provider = clean(b.provider, 60), sender = clean(b.sender, 20), key = typeof b.key === 'string' ? b.key.trim() : '';
+  if (provider.length > 60) return bad('provider');
+  if (sender.length > 20) return bad('sender');
+  if (key && (key.length < 8 || key.length > 300 || /\s/.test(key))) return bad('key');
+  const sets = ['provider = ?', 'sender = ?', 'remind = ?', 'updated_by = ?', 'updated_at = ?'], vals = [provider, sender, b.remind ? 1 : 0, user.id, Date.now()];
+  if (key) { sets.push('key_enc = ?', 'key_tail = ?'); vals.push(await seal(env, 'sms', enc.encode(key)), key.slice(-4)); }
+  else if (b.clearKey) sets.push("key_enc = NULL, key_tail = ''");
+  await env.DB.batch([env.DB.prepare(`UPDATE sms_settings SET ${sets.join(', ')} WHERE id = 1`).bind(...vals),
+    audit(env, user.id, 'sms_settings', `${key ? 'key changed · ' : b.clearKey ? 'key removed · ' : ''}reminders ${b.remind ? 'on' : 'off'}`)]);
+  return smsHome(req, env, user);
+}
+// Due reminders: every student who still owes (balance re-checked now), once per fee month + day. auto = the 5th/10th schedule (needs the switch on).
+async function smsRemind(env, userId, auto) {
+  const day = dhakaToday(), period = day.slice(0, 7);
+  const st = await env.DB.prepare('SELECT remind FROM sms_settings WHERE id = 1').first();
+  if (auto && (!st?.remind || !['05', '10'].includes(day.slice(8)))) return null;
+  const { results: live } = await env.DB.prepare(studentSql).all();
+  const { students } = await feeState(env, '1', []), cur = curMonth(), D = new Map(students.filter((s) => s.balance > 0).map((s) => [s.id, s]));
+  const done = new Set((await env.DB.prepare('SELECT student_id FROM sms_reminded WHERE period = ? AND day = ?').bind(period, day).all()).results.map((r) => r.student_id));
+  const tpl = (await smsTemplates(env)).due, msgs = [], skipped = [];
+  for (const s of live) { const f = D.get(s.id); if (!f || done.has(s.id)) continue;
+    const phone = smsPhone(s.gphone || s.phone); if (!phone) { skipped.push(s.name); continue; }
+    const t = smsFill(tpl, { name: s.name, due: bnNum(tk100(f.balance)), months: bnNum(f.months.filter((x) => x.due && x.m <= cur).length) });
+    msgs.push({ id: s.id, name: s.name, phone, text: t, segments: smsSegs(t) }); }
+  if (msgs.length) {
+    const ins = msgs.map((m) => env.DB.prepare('INSERT OR IGNORE INTO sms_reminded (student_id, period, day) VALUES (?, ?, ?)').bind(m.id, period, day));
+    for (let i = 0; i < ins.length; i += 50) await env.DB.batch(ins.slice(i, i + 50));
+  }
+  const out = msgs.length ? await smsRecord(env, userId, { kind: 'remind', text: tpl, target: `বকেয়া রিমাইন্ডার ${day}`, msgs, skipped }, 'remind') : { n: 0, segments: 0 };
+  return { day, n: out.n, segments: out.segments, skipped };
+}
+async function smsRemindNow(req, env, user) {
+  const r = await smsRemind(env, user.id, false);
+  await audit(env, user.id, 'sms_remind', `${r.day} · ${r.n}`).run();
+  return json({ ok: true, status: 'dry_run', ...r });
+}
+const SMS_GET = { '/api/sms': [smsHome, DESK], '/api/sms/send': [smsSendGet, DESK] };
+const SMS_POST = { '/api/sms/preview': [smsPreview, DESK], '/api/sms/send': [smsSend, DESK], '/api/sms/template': [smsTemplate, DESK],
+  '/api/sms/settings': [smsSettings, 'owner'], '/api/sms/remind': [smsRemindNow, 'owner'] };
+
+// --- Step 14: data & backup (owner only). Export = readable rows for CSV/XLSX (built in the browser). Import = old admissions, checked first, saved only after the owner approves.
+// Backup = every business table as JSON (no passwords, sessions, invites, MFA or SMS key). Restore = checked in full first, a safety snapshot is taken, then everything is replaced in one all-or-nothing batch.
+const EXPORTS = {
+  admissions: { date: 's.adm_date', sql: `SELECT s.sid AS "SRS ID", s.name_bn AS "নাম (বাংলা)", s.name_en AS "Name (English)", p.name AS "প্রোগ্রাম", x.class AS "শ্রেণি", x.name AS "ব্যাচ",
+      s.roll AS "রোল", s.year AS "বছর", s.adm_date AS "ভর্তির তারিখ", s.guardian AS "অভিভাবক", s.gphone AS "অভিভাবকের ফোন", s.phone AS "শিক্ষার্থীর ফোন", s.dob AS "জন্ম তারিখ",
+      s.address AS "ঠিকানা", s.school AS "স্কুল/কলেজ", s.gender AS "লিঙ্গ", s.blood AS "রক্তের গ্রুপ", s.pay / 100.0 AS "ভর্তির টাকা"
+      FROM students s JOIN batches x ON x.id = s.batch_id JOIN programs p ON p.id = x.program_id WHERE 1`, order: 's.adm_date, s.batch_id, s.roll' },
+  receipts: { date: 'r.paid_on', sql: `SELECT r.no AS "রসিদ নং", r.paid_on AS "তারিখ", s.sid AS "SRS ID", COALESCE(NULLIF(s.name_bn, ''), s.name_en) AS "নাম", p.name AS "প্রোগ্রাম", x.class AS "শ্রেণি", x.name AS "ব্যাচ",
+      CASE r.kind WHEN 'admission' THEN 'ভর্তি' ELSE 'মাসিক ফি' END AS "ধরন", CASE r.method WHEN 'bank' THEN 'ব্যাংক' ELSE 'নগদ' END AS "পদ্ধতি", r.amount / 100.0 AS "টাকা",
+      (SELECT group_concat(l.month, ' ') FROM receipt_lines l WHERE l.receipt_id = r.id) AS "মাস", CASE WHEN r.void_at IS NULL THEN '' ELSE 'বাতিল' END AS "বাতিল", r.void_reason AS "বাতিলের কারণ", r.note AS "নোট"
+      FROM receipts r JOIN students s ON s.id = r.student_id JOIN batches x ON x.id = s.batch_id JOIN programs p ON p.id = x.program_id WHERE 1`, order: 'r.paid_on, r.id' },
+  attendance: { date: 'd.date', sql: `SELECT d.date AS "তারিখ", p.name AS "প্রোগ্রাম", x.class AS "শ্রেণি", x.name AS "ব্যাচ", s.sid AS "SRS ID", s.roll AS "রোল", COALESCE(NULLIF(s.name_bn, ''), s.name_en) AS "নাম",
+      CASE m.status WHEN 'present' THEN 'উপস্থিত' WHEN 'late' THEN 'দেরি' WHEN 'absent' THEN 'অনুপস্থিত' ELSE 'ছুটি' END AS "অবস্থা"
+      FROM att_marks m JOIN att_days d ON d.id = m.day_id JOIN students s ON s.id = m.student_id JOIN batches x ON x.id = d.batch_id JOIN programs p ON p.id = x.program_id WHERE 1`, order: 'd.date, x.id, s.roll' },
+  results: { date: 'e.date', sql: `SELECT e.date AS "পরীক্ষার তারিখ", e.name AS "পরীক্ষা", CASE e.kind WHEN 'weekly' THEN 'সাপ্তাহিক' WHEN 'monthly' THEN 'মাসিক' ELSE 'মডেল টেস্ট' END AS "ধরন",
+      p.name AS "প্রোগ্রাম", x.class AS "শ্রেণি", x.name AS "ব্যাচ", s.sid AS "SRS ID", s.roll AS "রোল", COALESCE(NULLIF(s.name_bn, ''), s.name_en) AS "নাম",
+      json_extract(e.papers, '$[' || m.paper || '].n') AS "পেপার", json_extract(e.papers, '$[' || m.paper || '].m') AS "পূর্ণ নম্বর", CASE WHEN m.absent THEN 'অনুপস্থিত' ELSE m.marks END AS "প্রাপ্ত নম্বর"
+      FROM exam_marks m JOIN exams e ON e.id = m.exam_id JOIN students s ON s.id = m.student_id JOIN batches x ON x.id = e.batch_id JOIN programs p ON p.id = x.program_id WHERE 1`, order: 'e.date, e.id, s.roll, m.paper' },
+  expenses: { date: 'e.bill_date', nobatch: true, sql: `SELECT e.bill_date AS "তারিখ", e.category AS "খাত", e.title AS "বিবরণ", e.amount / 100.0 AS "টাকা", CASE e.method WHEN 'bank' THEN 'ব্যাংক' ELSE 'নগদ' END AS "পদ্ধতি",
+      CASE e.status WHEN 'approved' THEN 'অনুমোদিত' WHEN 'pending' THEN 'অপেক্ষায়' ELSE 'বাতিল' END AS "অবস্থা", e.note AS "নোট" FROM expenses e WHERE 1`, order: 'e.bill_date, e.id' },
+};
+const EXPORT_MAX = 50000;
+// GET /api/export?type=&from=&to=&program=&class=&batch= (dates inclusive, Bangladesh dates as stored)
+async function dataExport(req, env) {
+  const q = new URL(req.url).searchParams, x = EXPORTS[q.get('type')];
+  if (!x) return bad('type');
+  const from = q.get('from') || '', to = q.get('to') || '';
+  if ((from && !dateOk(from)) || (to && !dateOk(to)) || (from && to && from > to)) return bad('date');
+  let sql = x.sql; const binds = [];
+  if (from) { sql += ` AND ${x.date} >= ?`; binds.push(from); }
+  if (to) { sql += ` AND ${x.date} <= ?`; binds.push(to); }
+  if (!x.nobatch) {
+    for (const [k, col] of [['program', 'p.id'], ['batch', 'x.id']]) { const v = q.get(k); if (v) { if (!idOk(Number(v))) return bad(k); sql += ` AND ${col} = ?`; binds.push(Number(v)); } }
+    const c = q.get('class'); if (c) { if (c.length > 30) return bad('class'); sql += ' AND x.class = ?'; binds.push(c); }
+  }
+  const { results } = await env.DB.prepare(`${sql} ORDER BY ${x.order} LIMIT ${EXPORT_MAX + 1}`).bind(...binds).all();
+  if (results.length > EXPORT_MAX) return json({ error: 'too_many' }, 400);
+  const fields = results.length ? Object.keys(results[0]) : [...x.sql.matchAll(/AS "([^"]+)"/g)].map((m) => m[1]);
+  return json({ type: q.get('type'), fields, rows: results.map((r) => fields.map((f) => r[f])) });
+}
+
+const IMPORT_SID = /^SRS-\d{2}-B\d{2}-\d{3,4}$/;
+function importRow(r, today) {
+  const v = {}, err = [];
+  for (const [k, max] of [['name_bn', 80], ['name_en', 80], ['guardian', 80], ['address', 200], ['school', 120]]) { v[k] = clean(r[k], max); if (v[k].length > max) err.push(k); }
+  if (!v.name_bn && !v.name_en) err.push('name');
+  for (const k of ['phone', 'gphone']) { v[k] = phoneNorm(r[k]); if (v[k] && !/^01[3-9]\d{8}$/.test(v[k])) err.push(k); }
+  if (!v.phone && !v.gphone) err.push('gphone');
+  v.adm_date = typeof r.adm_date === 'string' ? r.adm_date.trim() : '';
+  if (!dateOk(v.adm_date) || v.adm_date > today || v.adm_date < '2000-01-01') err.push('adm_date');
+  v.dob = typeof r.dob === 'string' ? r.dob.trim() : '';
+  if (v.dob && (!dateOk(v.dob) || v.dob >= today || v.dob < '1950-01-01')) err.push('dob');
+  v.gender = /^(male|ছেলে|m)$/i.test(String(r.gender || '').trim()) ? 'Male' : /^(female|মেয়ে|f)$/i.test(String(r.gender || '').trim()) ? 'Female' : '';
+  v.blood = BLOOD.includes(String(r.blood || '').trim().toUpperCase()) ? String(r.blood).trim().toUpperCase() : '';
+  v.sid = typeof r.sid === 'string' ? r.sid.trim().toUpperCase() : '';
+  if (v.sid && !IMPORT_SID.test(v.sid)) err.push('sid');
+  v.roll = r.roll === '' || r.roll == null ? null : Number(String(r.roll).replace(/[০-৯]/g, (d) => '০১২৩৪৫৬৭৮৯'.indexOf(d)));
+  if (v.roll != null && !(Number.isInteger(v.roll) && v.roll > 0 && v.roll < 10000)) err.push('roll');
+  return { v, err };
+}
+// POST /api/import/check {batch, rows} → per row: problems and duplicates (in the file and already in SRS). Writes nothing.
+async function importCheck(req, env, user, b) {
+  const batch = idOk(b.batch) && await env.DB.prepare('SELECT x.id FROM batches x JOIN programs p ON p.id = x.program_id WHERE x.id = ? AND x.archived = 0 AND p.archived = 0').bind(b.batch).first();
+  if (!batch) return bad('batch');
+  if (!Array.isArray(b.rows) || !b.rows.length || b.rows.length > 2000) return bad('rows');
+  const today = dhakaToday(), out = b.rows.map((r) => importRow(r && typeof r === 'object' ? r : {}, today));
+  const { results: ex } = await env.DB.prepare(`SELECT sid, ${nameSql} AS name, gphone, batch_id, year, roll FROM students s`).all();
+  const sids = new Set(ex.map((s) => s.sid)), people = new Set(ex.map((s) => s.name + '|' + s.gphone)), rolls = new Set(ex.filter((s) => s.batch_id === batch.id).map((s) => s.year + '|' + s.roll));
+  const seenSid = new Map(), seenP = new Map();
+  return json({ rows: out.map(({ v, err }, i) => { const dup = [], key = (v.name_bn || v.name_en) + '|' + v.gphone;
+    if (v.sid && sids.has(v.sid)) dup.push('sid_in_srs');
+    if (people.has(key)) dup.push('person_in_srs');
+    if (v.sid) { if (seenSid.has(v.sid)) dup.push('sid_in_file'); else seenSid.set(v.sid, i); }
+    if (seenP.has(key)) dup.push('person_in_file'); else seenP.set(key, i);
+    const rollTaken = v.roll != null && v.adm_date && rolls.has(+v.adm_date.slice(0, 4) + '|' + v.roll);
+    return { err, dup, roll_taken: !!rollTaken }; }) });
+}
+// POST /api/import/commit {batch, rows} → saves the approved rows (max 500 a call). A valid unused old SRS ID / roll is kept; otherwise a new one is given.
+async function importCommit(req, env, user, b) {
+  const batch = idOk(b.batch) && await env.DB.prepare('SELECT x.id FROM batches x JOIN programs p ON p.id = x.program_id WHERE x.id = ? AND x.archived = 0 AND p.archived = 0').bind(b.batch).first();
+  if (!batch) return bad('batch');
+  if (!Array.isArray(b.rows) || !b.rows.length || b.rows.length > 500) return bad('rows');
+  const today = dhakaToday(), res = [];
+  for (const r of b.rows) {
+    const { v, err } = importRow(r && typeof r === 'object' ? r : {}, today);
+    if (err.length) { res.push({ ok: false, err }); continue; }
+    const year = +v.adm_date.slice(0, 4);
+    if (v.sid && await env.DB.prepare('SELECT 1 FROM students WHERE sid = ?').bind(v.sid).first()) { res.push({ ok: false, err: ['sid_taken'] }); continue; }
+    const free = v.roll != null && !(await env.DB.prepare('SELECT 1 FROM students WHERE batch_id = ? AND year = ? AND roll = ?').bind(batch.id, year, v.roll).first());
+    const rollSql = free ? '?19' : '(SELECT COALESCE(MAX(roll), 0) + 1 FROM students WHERE batch_id = ?2 AND year = ?3)';
+    try {
+      const row = await env.DB.prepare(`INSERT INTO students (sid, batch_id, year, roll, adm_date, name_bn, name_en, phone, guardian, gphone, dob, address, school, gender, blood, pay, photo_key, created_by, created_at)
+        SELECT COALESCE(NULLIF(?20, ''), printf('SRS-%02d-B%02d-%03d', ?1, ?2, n)), ?2, ?3, n, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, NULL, ?17, ?18
+        FROM (SELECT ${rollSql} AS n) RETURNING sid, roll`).bind(year % 100, batch.id, year, v.adm_date, v.name_bn, v.name_en, v.phone, v.guardian, v.gphone, v.dob, v.address, v.school, v.gender, v.blood, 0, null, user.id, Date.now(), v.roll, v.sid).first();
+      res.push({ ok: true, sid: row.sid, roll: row.roll });
+    } catch { res.push({ ok: false, err: ['save'] }); }
+  }
+  const n = res.filter((r) => r.ok).length;
+  if (n) await audit(env, user.id, 'import', `${n}`).run();
+  return json({ ok: true, saved: n, rows: res });
+}
+
+// ---- Students list + correct details (owner + office) and the teacher directory (owner). ----
+// GET /api/students?batch=&q= → up to 300 rows, newest first, with the total.
+async function studentList(req, env) {
+  const p = new URL(req.url).searchParams, rawB = p.get('batch') || '', batch = Number(rawB);
+  if (rawB && !idOk(batch)) return bad('batch');
+  const q = clean(p.get('q') || '', 40).replace(/[০-৯]/g, (d) => '০১২৩৪৫৬৭৮৯'.indexOf(d));
+  const where = [], args = [];
+  if (batch) { where.push('s.batch_id = ?'); args.push(batch); }
+  if (q) {
+    const like = '%' + q.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
+    where.push(`(s.sid LIKE ? ESCAPE '\\' OR s.name_bn LIKE ? ESCAPE '\\' OR s.name_en LIKE ? ESCAPE '\\' OR s.gphone LIKE ? ESCAPE '\\' OR s.phone LIKE ? ESCAPE '\\' OR CAST(s.roll AS TEXT) = ?)`);
+    args.push(like, like, like, like, like, q.replace(/^0+/, ''));
+  }
+  const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const from = 'FROM students s JOIN batches x ON x.id = s.batch_id JOIN programs p ON p.id = x.program_id';
+  const [{ results }, total] = await Promise.all([
+    env.DB.prepare(`SELECT s.id, s.sid, s.roll, s.adm_date, ${nameSql} AS name, s.name_en, s.guardian, s.gphone, s.phone, s.photo_key IS NOT NULL AS photo,
+      x.id AS batch_id, x.name AS batch, x.class, p.name AS program ${from} ${w} ORDER BY s.id DESC LIMIT 300`).bind(...args).all(),
+    env.DB.prepare(`SELECT COUNT(*) AS n ${from} ${w}`).bind(...args).first()]);
+  return json({ students: results, total: total.n });
+}
+
+// POST {id, reason, name_bn, name_en, phone, guardian, gphone, dob, address, school, gender, blood} → corrects the details.
+// SRS ID, batch, roll, admission date, payment and photo stay as they are. The reason and the changed fields go to the audit log.
+const ST_FIELDS = ['name_bn', 'name_en', 'phone', 'guardian', 'gphone', 'dob', 'address', 'school', 'gender', 'blood'];
+async function studentEdit(req, env, user, b) {
+  if (!idOk(b.id)) return bad('id');
+  const reason = clean(b.reason, 200);
+  if (reason.length < 3 || reason.length > 200) return bad('reason');
+  const old = await env.DB.prepare(`SELECT id, sid, ${ST_FIELDS.join(', ')} FROM students WHERE id = ?`).bind(b.id).first();
+  if (!old) return json({ error: 'not_found' }, 404);
+  const v = {}, today = dhakaToday();
+  for (const [k, max] of [['name_bn', 80], ['name_en', 80], ['guardian', 80], ['address', 200], ['school', 120]]) {
+    v[k] = clean(b[k], max);
+    if (v[k].length > max) return bad(k);
+  }
+  if (!v.name_bn && !v.name_en) return bad('name');
+  for (const k of ['phone', 'gphone']) {
+    v[k] = phoneNorm(b[k]);
+    if (v[k] && !/^01[3-9]\d{8}$/.test(v[k])) return bad(k);
+  }
+  if (!v.phone && !v.gphone) return bad('gphone');
+  v.dob = typeof b.dob === 'string' ? b.dob : '';
+  if (v.dob && (!dateOk(v.dob) || v.dob >= today || v.dob < '1950-01-01')) return bad('dob');
+  v.gender = ['Male', 'Female'].includes(b.gender) ? b.gender : '';
+  v.blood = BLOOD.includes(b.blood) ? b.blood : '';
+  const changed = ST_FIELDS.filter((k) => v[k] !== old[k]);
+  if (!changed.length) return json({ ok: true, changed: 0 });
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE students SET ${changed.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).bind(...changed.map((k) => v[k]), old.id),
+    audit(env, user.id, 'student_edit', `${old.sid} · ${changed.join(', ')} · ${reason}`)]);
+  return json({ ok: true, changed: changed.length });
+}
+
+// Teacher directory. GET (owner + office): active teachers; has_login = an active teacher account with the same email exists.
+async function teacherList(req, env) {
+  const { results } = await env.DB.prepare(`SELECT t.id, t.name, t.phone, t.email, t.address, t.subject,
+      EXISTS (SELECT 1 FROM staff s WHERE s.active = 1 AND s.role = 'teacher' AND t.email <> '' AND s.email = t.email) AS has_login
+    FROM teachers t WHERE t.active = 1 ORDER BY t.name COLLATE NOCASE`).all();
+  return json({ teachers: results });
+}
+// POST {id?, name, phone, email, address, subject} (owner) → add or edit.
+async function teacherSave(req, env, user, b) {
+  const v = { name: clean(b.name, 80), address: clean(b.address, 200), subject: clean(b.subject, 80), email: clean(b.email, 120).toLowerCase(), phone: phoneNorm(b.phone) };
+  if (!v.name || v.name.length > 80 || /[<>]/.test(v.name)) return bad('name');
+  if (v.address.length > 200) return bad('address');
+  if (v.subject.length > 80) return bad('subject');
+  if (v.phone && !/^01[3-9]\d{8}$/.test(v.phone)) return bad('phone');
+  if (v.email && (v.email.length > 120 || !/^[^\s@'"<>]+@[^\s@'"<>]+\.[^\s@'"<>]+$/.test(v.email))) return bad('email');
+  if (b.id != null) {
+    if (!idOk(b.id)) return bad('id');
+    if (!await env.DB.prepare('SELECT 1 FROM teachers WHERE id = ? AND active = 1').bind(b.id).first()) return json({ error: 'not_found' }, 404);
+    await env.DB.batch([
+      env.DB.prepare('UPDATE teachers SET name = ?, phone = ?, email = ?, address = ?, subject = ? WHERE id = ? AND active = 1').bind(v.name, v.phone, v.email, v.address, v.subject, b.id),
+      audit(env, user.id, 'teacher_edit', v.name)]);
+    return json({ ok: true, id: b.id });
+  }
+  const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM teachers WHERE active = 1').first();
+  if (n.n >= 500) return bad('too_many');
+  const r = await env.DB.batch([
+    env.DB.prepare('INSERT INTO teachers (name, phone, email, address, subject, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id').bind(v.name, v.phone, v.email, v.address, v.subject, Date.now()),
+    audit(env, user.id, 'teacher_add', v.name)]);
+  return json({ ok: true, id: r[0].results[0].id });
+}
+// POST {id} (owner) → hides the teacher from the directory.
+async function teacherRemove(req, env, user, b) {
+  if (!idOk(b.id)) return bad('id');
+  const t = await env.DB.prepare('SELECT name FROM teachers WHERE id = ? AND active = 1').bind(b.id).first();
+  if (!t) return json({ error: 'not_found' }, 404);
+  await env.DB.batch([env.DB.prepare('UPDATE teachers SET active = 0 WHERE id = ?').bind(b.id), audit(env, user.id, 'teacher_remove', t.name)]);
+  return json({ ok: true });
+}
+const SP_GET = { '/api/students': [studentList, DESK], '/api/teachers': [teacherList, DESK] };
+const SP_POST = { '/api/student/edit': [studentEdit, DESK], '/api/teacher/save': [teacherSave, DESK], '/api/teacher/remove': [teacherRemove, 'owner'] };
+
+const BK_TABLES = ['programs', 'batches', 'students', 'att_days', 'att_marks', 'att_changes', 'fee_rates', 'waivers', 'waiver_log', 'receipts', 'receipt_lines', 'expenses',
+  'routines', 'exams', 'exam_marks', 'notices', 'sms_templates', 'sms_sends', 'sms_msgs', 'sms_reminded', 'teachers'];
+const BK_VER = 1;
+async function bkMeta(env) {
+  const meta = {};
+  for (const t of BK_TABLES) {
+    const [cols, fks] = (await env.DB.batch([env.DB.prepare(`PRAGMA table_info(${t})`), env.DB.prepare(`PRAGMA foreign_key_list(${t})`)])).map((r) => r.results);
+    meta[t] = { cols: cols.map((c) => c.name), notnull: cols.filter((c) => c.notnull && c.dflt_value == null && !c.pk).map((c) => c.name), fks: fks.map((f) => ({ table: f.table, from: f.from, to: f.to || 'id' })) };
+  }
+  return meta;
+}
+async function bkMake(env) {
+  const tables = {};
+  for (const t of BK_TABLES) tables[t] = (await env.DB.prepare(`SELECT * FROM ${t}`).all()).results;
+  const mig = await env.DB.prepare("SELECT name FROM d1_migrations ORDER BY id DESC LIMIT 1").first().catch(() => null);
+  return { app: 'srs-academy', version: BK_VER, schema: mig?.name || '', created_at: Date.now(), day: dhakaToday(), photos: 'not included (kept in private storage)', tables };
+}
+async function backupDownload(req, env, user) {
+  const bk = await bkMake(env);
+  await audit(env, user.id, 'backup_download', bk.day).run();
+  return new Response(JSON.stringify(bk), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+    'Content-Disposition': `attachment; filename="srs-backup-${bk.day}.json"` } });
+}
+// Snapshots in private R2 under bk/: daily (keep 7), monthly on the 1st (keep 12), manual and pre-restore (keep 10 each).
+const SNAP_KEEP = { daily: 7, monthly: 12, manual: 10, prerestore: 10 };
+async function snapTake(env, kind) {
+  const bk = await bkMake(env), key = `bk/${kind}/${bk.day}-${Date.now()}.json`;
+  await env.PHOTOS.put(key, JSON.stringify(bk), { httpMetadata: { contentType: 'application/json' }, customMetadata: { kind, day: bk.day, rows: String(Object.values(bk.tables).reduce((a, r) => a + r.length, 0)) } });
+  const list = (await env.PHOTOS.list({ prefix: `bk/${kind}/` })).objects.sort((a, b) => (a.key < b.key ? 1 : -1));
+  for (const o of list.slice(SNAP_KEEP[kind])) await env.PHOTOS.delete(o.key);
+  return key;
+}
+async function snapList(env) {
+  const out = [];
+  for (const k of Object.keys(SNAP_KEEP)) for (const o of (await env.PHOTOS.list({ prefix: `bk/${k}/`, include: ['customMetadata'] })).objects) out.push({ key: o.key, kind: k, size: o.size, at: +o.key.split('-').at(-1).replace('.json', ''), rows: +(o.customMetadata?.rows || 0) });
+  return out.sort((a, b) => b.at - a.at);
+}
+const snapKeyOk = (k) => typeof k === 'string' && /^bk\/(daily|monthly|manual|prerestore)\/\d{4}-\d{2}-\d{2}-\d{13}\.json$/.test(k);
+async function backupHome(req, env) { return json({ snapshots: await snapList(env), tables: BK_TABLES }); }
+async function snapGet(req, env, user) {
+  const key = new URL(req.url).searchParams.get('key');
+  const o = snapKeyOk(key) && await env.PHOTOS.get(key);
+  if (!o) return json({ error: 'not_found' }, 404);
+  return new Response(o.body, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Disposition': `attachment; filename="srs-${key.split('/')[1]}-${key.split('/')[2]}"` } });
+}
+async function snapNow(req, env, user) { const key = await snapTake(env, 'manual'); await audit(env, user.id, 'backup_snapshot', key).run(); return json({ ok: true, key, snapshots: await snapList(env) }); }
+// Full check of a backup without touching data: right app/version, only known tables/columns, required values present, every link points to a row in the backup.
+async function bkCheck(env, bk) {
+  if (!bk || bk.app !== 'srs-academy' || bk.version !== BK_VER || !bk.tables || typeof bk.tables !== 'object') return { error: 'format' };
+  const meta = await bkMeta(env), counts = {}, problems = [];
+  for (const t of Object.keys(bk.tables)) if (!BK_TABLES.includes(t)) problems.push(`unknown table ${t}`);
+  const staff = new Set((await env.DB.prepare('SELECT id FROM staff').all()).results.map((r) => r.id)), ids = {};
+  for (const t of BK_TABLES) { const rows = bk.tables[t] || []; if (!Array.isArray(rows)) { problems.push(`${t}: not a list`); continue; }
+    counts[t] = rows.length; ids[t] = new Set(rows.map((r) => r && r.id)); }
+  for (const t of BK_TABLES) {
+    const rows = bk.tables[t] || [], m = meta[t];
+    for (const [i, r] of rows.entries()) {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) { problems.push(`${t} #${i + 1}: bad row`); continue; }
+      for (const k of Object.keys(r)) if (!m.cols.includes(k)) { problems.push(`${t}: unknown column ${k}`); break; }
+      for (const k of m.notnull) if (r[k] == null) { problems.push(`${t} #${i + 1}: ${k} missing`); break; }
+      for (const f of m.fks) { const v = r[f.from]; if (v == null || f.table === 'staff') continue;
+        if (!ids[f.table]?.has(v)) { problems.push(`${t} #${i + 1}: ${f.from} → ${f.table} ${v} not in backup`); break; } }
+      if (problems.length > 20) break;
+    }
+  }
+  return { counts, problems: problems.slice(0, 20), meta, staff };
+}
+async function readBody(req) { const t = await req.text(); if (t.length > 40 * 1024 * 1024) throw new Error('too_large'); return JSON.parse(t); }
+async function restoreCheck(req, env, user) {
+  let bk; try { bk = await readBody(req); } catch { return json({ error: 'format' }, 400); }
+  const c = await bkCheck(env, bk);
+  if (c.error) return json({ error: c.error }, 400);
+  const now = {}; for (const t of BK_TABLES) now[t] = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${t}`).first()).n;
+  return json({ ok: !c.problems.length, day: bk.day, created_at: bk.created_at, schema: bk.schema, counts: c.counts, current: now, problems: c.problems });
+}
+// Replace everything with the backup. Body: {confirm: 'RESTORE', backup} or {confirm: 'RESTORE', key} (a saved snapshot).
+async function restoreRun(req, env, user) {
+  let b; try { b = await readBody(req); } catch { return json({ error: 'format' }, 400); }
+  if (!b || b.confirm !== 'RESTORE') return bad('confirm');
+  let bk = b.backup;
+  if (b.key) { const o = snapKeyOk(b.key) && await env.PHOTOS.get(b.key); if (!o) return json({ error: 'not_found' }, 404); bk = await o.json(); }
+  const c = await bkCheck(env, bk);
+  if (c.error || c.problems.length) return json({ error: 'check_failed', problems: c.problems || [] }, 400);
+  const safety = await snapTake(env, 'prerestore'); // undo point
+  const stmts = [...BK_TABLES].reverse().map((t) => env.DB.prepare(`DELETE FROM ${t}`));
+  for (const t of BK_TABLES) {
+    const rows = bk.tables[t] || [], cols = c.meta[t].cols, staffCols = c.meta[t].fks.filter((f) => f.table === 'staff').map((f) => f.from);
+    const fixed = rows.map((r) => Object.fromEntries(cols.map((k) => [k, staffCols.includes(k) && r[k] != null && !c.staff.has(r[k]) ? null : r[k] ?? null])));
+    for (let i = 0; i < fixed.length; i += 400) stmts.push(env.DB.prepare(`INSERT INTO ${t} (${cols.join(', ')}) SELECT ${cols.map((k) => `json_extract(value, '$."${k}"')`).join(', ')} FROM json_each(?)`).bind(JSON.stringify(fixed.slice(i, i + 400))));
+  }
+  stmts.push(audit(env, user.id, 'restore', `${bk.day} · ${b.key || 'file'}`));
+  await env.DB.batch(stmts); // one transaction: all or nothing
+  return json({ ok: true, safety, counts: c.counts });
+}
+async function dailySnapshots(env) {
+  const day = dhakaToday();
+  await snapTake(env, 'daily');
+  if (day.endsWith('-01')) await snapTake(env, 'monthly');
+}
+const DATA_GET = { '/api/export': dataExport, '/api/backup': backupHome, '/api/backup/download': backupDownload, '/api/backup/snapshot': snapGet };
+const DATA_POST = { '/api/import/check': importCheck, '/api/import/commit': importCommit, '/api/backup/snapshot': snapNow };
 
 async function api(req, env, ctx, path) {
   if (path === '/api/session' && req.method === 'GET') {
@@ -1201,6 +1976,90 @@ async function api(req, env, ctx, path) {
   if (req.method === 'GET' && (path === '/api/batches' || path === '/api/roster' || path === '/api/att')) {
     const [user, no] = await requireStaff(req, env, path === '/api/att' ? ATT : ALL3);
     return no || { '/api/batches': batchList, '/api/roster': roster, '/api/att': attGet }[path](req, env, user);
+  }
+  if (DATA_GET[path] && req.method === 'GET') {
+    const [user, no] = await requireStaff(req, env, 'owner');
+    return no || DATA_GET[path](req, env, user);
+  }
+  if ((DATA_POST[path] || path === '/api/restore/check' || path === '/api/restore') && req.method === 'POST') {
+    if (!sameOrigin(req)) return json({ error: 'forbidden' }, 403);
+    const [user, no] = await requireStaff(req, env, 'owner');
+    if (no) return no;
+    if (path === '/api/restore/check') return restoreCheck(req, env, user);
+    if (path === '/api/restore') return restoreRun(req, env, user);
+    if (Number(req.headers.get('Content-Length') || 0) > 4 * MAX_BODY) return json({ error: 'too_large' }, 413);
+    let body;
+    try { const t = await req.text(); if (t.length > 4 * MAX_BODY) return json({ error: 'too_large' }, 413); body = JSON.parse(t); } catch { return json({ error: 'bad_request' }, 400); }
+    return body && typeof body === 'object' ? DATA_POST[path](req, env, user, body) : json({ error: 'bad_request' }, 400);
+  }
+  if (req.method === 'GET' && SP_GET[path]) {
+    const [user, no] = await requireStaff(req, env, SP_GET[path][1]);
+    return no || SP_GET[path][0](req, env, user);
+  }
+  if (req.method === 'POST' && SP_POST[path]) {
+    if (!sameOrigin(req)) return json({ error: 'forbidden' }, 403);
+    const [user, no] = await requireStaff(req, env, SP_POST[path][1]);
+    if (no) return no;
+    if (Number(req.headers.get('Content-Length') || 0) > MAX_BODY) return json({ error: 'too_large' }, 413);
+    let body;
+    try { const t = await req.text(); if (t.length > MAX_BODY) return json({ error: 'too_large' }, 413); body = JSON.parse(t); } catch { return json({ error: 'bad_request' }, 400); }
+    return body && typeof body === 'object' ? SP_POST[path][0](req, env, user, body) : json({ error: 'bad_request' }, 400);
+  }
+  if (req.method === 'GET' && SMS_GET[path]) {
+    const [user, no] = await requireStaff(req, env, SMS_GET[path][1]);
+    return no || SMS_GET[path][0](req, env, user);
+  }
+  if (req.method === 'POST' && SMS_POST[path]) {
+    if (!sameOrigin(req)) return json({ error: 'forbidden' }, 403);
+    const [user, no] = await requireStaff(req, env, SMS_POST[path][1]);
+    if (no) return no;
+    if (Number(req.headers.get('Content-Length') || 0) > MAX_BODY) return json({ error: 'too_large' }, 413);
+    let body;
+    try { const t = await req.text(); if (t.length > MAX_BODY) return json({ error: 'too_large' }, 413); body = JSON.parse(t); } catch { return json({ error: 'bad_request' }, 400); }
+    return body && typeof body === 'object' ? SMS_POST[path][0](req, env, user, body) : json({ error: 'bad_request' }, 400);
+  }
+  if (req.method === 'GET' && RP_GET[path]) {
+    const [user, no] = await requireStaff(req, env, RP_GET[path][1]);
+    return no || RP_GET[path][0](req, env, user);
+  }
+  if (req.method === 'GET' && path === '/api/notices') {
+    const [user, no] = await requireStaff(req, env, NT_STAFF);
+    return no || noticeList(req, env, user);
+  }
+  if (req.method === 'POST' && NT_POST[path]) {
+    if (!sameOrigin(req)) return json({ error: 'forbidden' }, 403);
+    const [user, no] = await requireStaff(req, env, NT_POST[path][1]);
+    if (no) return no;
+    if (Number(req.headers.get('Content-Length') || 0) > MAX_BODY) return json({ error: 'too_large' }, 413);
+    let body;
+    try { const t = await req.text(); if (t.length > MAX_BODY) return json({ error: 'too_large' }, 413); body = JSON.parse(t); } catch { return json({ error: 'bad_request' }, 400); }
+    return body && typeof body === 'object' ? NT_POST[path][0](req, env, user, body) : json({ error: 'bad_request' }, 400);
+  }
+  if (req.method === 'GET' && EX_GET[path]) {
+    const [user, no] = await requireStaff(req, env, EX_STAFF);
+    return no || EX_GET[path](req, env, user);
+  }
+  if (req.method === 'POST' && EX_POST[path]) {
+    if (!sameOrigin(req)) return json({ error: 'forbidden' }, 403);
+    const [user, no] = await requireStaff(req, env, EX_POST[path][1]);
+    if (no) return no;
+    if (Number(req.headers.get('Content-Length') || 0) > MAX_BODY) return json({ error: 'too_large' }, 413);
+    let body;
+    try { const t = await req.text(); if (t.length > MAX_BODY) return json({ error: 'too_large' }, 413); body = JSON.parse(t); } catch { return json({ error: 'bad_request' }, 400); }
+    return body && typeof body === 'object' ? EX_POST[path][0](req, env, user, body) : json({ error: 'bad_request' }, 400);
+  }
+  if (req.method === 'GET' && path === '/api/routine') {
+    const [user, no] = await requireStaff(req, env, ALL3);
+    return no || routineGet(req, env, user);
+  }
+  if (req.method === 'POST' && path === '/api/routine/save') {
+    if (!sameOrigin(req)) return json({ error: 'forbidden' }, 403);
+    const [user, no] = await requireStaff(req, env, 'owner');
+    if (no) return no;
+    if (Number(req.headers.get('Content-Length') || 0) > MAX_BODY) return json({ error: 'too_large' }, 413);
+    let body;
+    try { const t = await req.text(); if (t.length > MAX_BODY) return json({ error: 'too_large' }, 413); body = JSON.parse(t); } catch { return json({ error: 'bad_request' }, 400); }
+    return body && typeof body === 'object' ? routineSave(req, env, user, body) : json({ error: 'bad_request' }, 400);
   }
   if (req.method === 'POST' && path === '/api/att/save') {
     if (!sameOrigin(req)) return json({ error: 'forbidden' }, 403);
@@ -1248,6 +2107,8 @@ async function api(req, env, ctx, path) {
 }
 
 export default {
+  // Daily at 10:00 Asia/Dhaka (04:00 UTC): a private backup snapshot (daily, plus monthly on the 1st). Due reminders run only on the 5th and 10th and only when the owner turned them on; a missed day is not replayed. Dry run only.
+  async scheduled(ev, env, ctx) { ctx.waitUntil(Promise.allSettled([smsRemind(env, null, true), dailySnapshots(env)])); },
   async fetch(req, env, ctx) {
     const path = new URL(req.url).pathname;
     try {
