@@ -2106,10 +2106,14 @@ async function api(req, env, ctx, path) {
   return json({ error: 'not_found' }, 404);
 }
 
+// Demo without R2 (wrangler --env demo has no PHOTOS bucket): photos and snapshots are not stored; the backup download still works.
+const NO_R2 = { put: async () => {}, get: async () => null, delete: async () => {}, list: async () => ({ objects: [] }) };
+const withR2 = (env) => (env.PHOTOS ? env : { ...env, PHOTOS: NO_R2 });
 export default {
   // Daily at 10:00 Asia/Dhaka (04:00 UTC): a private backup snapshot (daily, plus monthly on the 1st). Due reminders run only on the 5th and 10th and only when the owner turned them on; a missed day is not replayed. Dry run only.
-  async scheduled(ev, env, ctx) { ctx.waitUntil(Promise.allSettled([smsRemind(env, null, true), dailySnapshots(env)])); },
+  async scheduled(ev, env, ctx) { env = withR2(env); ctx.waitUntil(Promise.allSettled([smsRemind(env, null, true), dailySnapshots(env)])); },
   async fetch(req, env, ctx) {
+    env = withR2(env);
     const path = new URL(req.url).pathname;
     try {
       const res = path.startsWith('/api/') ? await api(req, env, ctx, path)
